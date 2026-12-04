@@ -8123,6 +8123,16 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		return b
 	}
+	// a relayed Responses reply's usage with the details a relay leaves out
+	// when nothing reasoned, which a client reading it into a struct with
+	// them required ends the turn over (responses_usage.go). A stream's end
+	// event is fixed as it passes, last of the filters; a reply that came
+	// whole is held from the start, before any filter below takes it, and
+	// goes on through them from its drain.
+	var usageTidy *responsesUsageTidy
+	if proto == provider.Responses {
+		usageTidy = &responsesUsageTidy{sse: sse}
+	}
 	buf := make([]byte, 32<<10)
 	var rerr error
 	// atLine says whether what the client has ends a line, so what is
@@ -8234,6 +8244,12 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				holdTail = true
 			}
 			out := buf[:n]
+			if usageTidy != nil && !usageTidy.sse {
+				// first, before whole, written and made take the body: a
+				// reply that came whole was otherwise drained past this
+				// filter (responses_usage.go)
+				out = usageTidy.write(out)
+			}
 			if tidy != nil {
 				out = tidy.write(out)
 			}
@@ -8283,6 +8299,9 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			if thinkSigs != nil {
 				out = thinkSigs.write(out)
 			}
+			if usageTidy != nil && usageTidy.sse {
+				out = usageTidy.write(out)
+			}
 			if enumTidy != nil {
 				out = enumTidy.write(out)
 			}
@@ -8317,6 +8336,28 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			b = sigs.write(b)
 		}
 		return out(b)
+	}
+	if usageTidy != nil && !usageTidy.sse {
+		// the reply that came whole was held before any filter saw it: it
+		// goes on through each of them from its end, and each holds it
+		// again until its own drain has run
+		b := usageTidy.flush()
+		if tidy != nil {
+			b = tidy.write(b)
+		}
+		if spaces != nil {
+			b = spaces.write(b)
+		}
+		if written != nil {
+			b = written.write(b)
+		}
+		if whole != nil {
+			b = whole.write(b)
+		}
+		if search != nil {
+			b = search.write(b)
+		}
+		write(sign(b))
 	}
 	if tidy != nil {
 		out := tidy.flush()
@@ -8427,6 +8468,10 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	}
 	if enumTidy != nil {
 		write(enumTidy.flush())
+	}
+	if usageTidy != nil && usageTidy.sse {
+		// a stream's last event was held by this filter alone
+		write(usageTidy.flush())
 	}
 	if sse {
 		sniff.drain()
